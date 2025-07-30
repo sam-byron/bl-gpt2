@@ -1,0 +1,23 @@
+{
+    "block_size": 512,
+    "batch_size": 9,
+    "grad_accum": 2,
+    "num_epochs": 6,
+    "model_name": "gpt2",
+    "vocab_size": 50257,
+    "n_positions": 512,
+    "n_embed": 768,
+    "n_layer": 16,
+    "n_head": 12,
+    "dataset_split": "train",
+    "learning_rate": 1e-4,
+    "weight_decay": 0.01,
+    "warmup_steps": 1000,
+    "checkpoint_path": "model_babylm_full_checkpoint.pt",
+    "cache_path": "model_babylm_full",
+    "max_new_tokens": 400,
+    "max_response_length": 150,
+    "temperature": 0.9,
+    "top_p": 0.8,
+    "chunk_size": 8000
+}
