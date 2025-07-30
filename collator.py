@@ -22,6 +22,7 @@ class Collator:
         # labels[:, -1] = self.pad_id  # last label is always the pad token
         labels[attention_mask == 0] = -100  
         # labels = labels.masked_fill(input_ids == self.pad_id, -100)
+        # input_ids[attention_mask == 0] = -100
         return {
             "input_ids":      input_ids,
             "attention_mask": attention_mask,

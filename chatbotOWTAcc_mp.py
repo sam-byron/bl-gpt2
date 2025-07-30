@@ -6,6 +6,7 @@ from transformers import GPT2LMHeadModel, GPT2Config, AutoTokenizer, get_schedul
 from torch.optim import AdamW
 from tqdm import tqdm
 from accelerate import Accelerator, DataLoaderConfiguration
+from accelerate.local_sgd import LocalSGD
 # from iter_data_loader import iter_data_loader
 from data_loader import data_loader
 from evaluation import evaluate_perplexity, create_test_subset
@@ -35,75 +36,6 @@ def build_model(config):
     model = GPT2LMHeadModel(model_config)
 
     return model
-
-# def train_loop(accelerator, model, tokenizer, train_loader, val_loader, optimizer, scheduler, config, checkpoint_path, start_epoch):
-    
-#     num_epochs = config["num_epochs"]
-
-#     num_epochs = config["num_epochs"]
-
-#     if start_epoch >= num_epochs:
-#         print("Training already completed. Exiting.")
-#         return
-    
-#     # Track time for periodic checkpoint saving
-#     last_checkpoint_time = time.time()
-#     model.train()
-#     for epoch in range(start_epoch, num_epochs):
-#         model.train()
-#         total_loss = 0
-
-#         step_bar = tqdm(train_loader, desc=f"Epoch {epoch + 1}", leave=False, position=0)
-#         loss_bar = tqdm(total=len(train_loader), desc="Loss", leave=False, position=1, bar_format="{l_bar}{bar}| {postfix}")
-#         for step, batch in enumerate(
-#             step_bar
-            
-#             ):
-#             with accelerator.accumulate(model):
-#                 with accelerator.autocast():
-#                     outputs = model(
-#                         input_ids=batch["input_ids"],
-#                         attention_mask=batch["attention_mask"],
-#                         labels=batch["labels"],
-#                     )
-#                     loss = outputs.loss
-#                     # total_loss += loss.item()
-
-#                     accelerator.backward(loss)
-#                     optimizer.step()
-#                     scheduler.step()
-#                     optimizer.zero_grad()
-
-#                     loss = accelerator.gather(loss).mean()  # Gather and average the loss across all processes
-#                     total_loss += loss.item()
-#                     avg = total_loss / (step + 1)
-#                     loss_bar.update(1)
-#                     loss_bar.set_postfix({"loss": avg})
-                    
-#                     current_time = time.time()
-#                     if current_time - last_checkpoint_time >= 30 * 60:
-#                         accelerator.wait_for_everyone()
-#                         if accelerator.is_main_process:
-#                             accelerator.save_state(output_dir=checkpoint_path, safe_serialization=False)
-#                             unwrapped_model = accelerator.unwrap_model(model)
-#                             unwrapped_model.save_pretrained(checkpoint_path)
-#                         accelerator.wait_for_everyone()
-#                         last_checkpoint_time = current_time
-#                         if accelerator.is_main_process:
-#                             print(f"Epoch {epoch + 1}, Step {step + 1}/{steps_per_epoch}, Reduced Loss: {total_loss/(step+1):.4f}")
-#                         # # Evaluate perplexity on a subset of the test set
-#                         # test_subset_loss, perplexity = evaluate_perplexity(model, tokenizer, val_loader, accelerator, val_steps_per_epoch)
-#                         # if accelerator.is_main_process:
-#                         #     tqdm.write(
-#                         #         f"Epoch {epoch + 1} Subset test Loss: {test_subset_loss:.4f}, "
-#                         #         f"Perplexity: {perplexity:.4f}"
-#                         #     )
-        
-#         # if accelerator.is_main_process:
-#         print(f"Epoch {epoch + 1} reduced loss: {loss:.4f}")
-#         accelerator.wait_for_everyone()
-#         accelerator.save_state(output_dir=checkpoint_path)
-
 
 import time
 import datetime
@@ -160,84 +92,80 @@ def train_loop(
             bar_format="{l_bar}{bar}| {postfix}",
             disable=not is_main,
         )
+        with LocalSGD(accelerator=accelerator, model=model, local_sgd_steps=8, enabled=True) as local_sgd:
+            for step, batch in enumerate(train_loader):
+                # --- ensure every GPU sees the same sequence‐length before any collectives ---
+                # pad each tensor in batch to the global max length across processes
+                for key in ("input_ids", "attention_mask", "labels"):
+                    batch[key] = accelerator.pad_across_processes(batch[key], dim=1)
 
-        for step, batch in enumerate(train_loader):
-            # --- ensure every GPU sees the same sequence‐length before any collectives ---
-            # pad each tensor in batch to the global max length across processes
-            for key in ("input_ids", "attention_mask", "labels"):
-                batch[key] = accelerator.pad_across_processes(batch[key], dim=1)
-
-            with accelerator.accumulate(model):
-                with accelerator.autocast():
-                    outputs = model(
-                        input_ids=batch["input_ids"],
-                        attention_mask=batch["attention_mask"],
-                        labels=batch["labels"],
-                    )
-                    loss = outputs.loss
-
-                    accelerator.backward(loss)
-                    optimizer.step()
-                    scheduler.step()
-                    optimizer.zero_grad()
-
-                    # Gather and average loss across GPUs
-                    loss = accelerator.gather(loss).mean()
-                    total_loss += loss.item()
-                    avg_loss = total_loss / (step + 1)
-                # print("done accumulating gradients")
-                # Count only real tokens on this shard
-                accelerator.wait_for_everyone()
-                real_tokens = accelerator.gather(batch["attention_mask"]).sum().item()
-                processed_tokens += real_tokens
-                # print("Done gathering real tokens")
-                if is_main:
-                    # print("updating bars")
-                    token_bar.update(real_tokens)
-                    # Update loss bar
-                    loss_bar.update(1)
-                    loss_bar.set_postfix({"loss": f"{avg_loss:.4f}"})
-                    # Update token bar postfix with tok/s and ETA
-                    elapsed = time.time() - epoch_start
-                    tok_per_sec = processed_tokens / elapsed if elapsed > 0 else 0
-                    remaining = max(total_tokens - processed_tokens, 0)
-                    eta_sec = remaining / tok_per_sec if tok_per_sec > 0 else 0
-                    eta_str = str(datetime.timedelta(seconds=int(eta_sec)))
-                    token_bar.set_postfix({
-                        "tok/s": f"{tok_per_sec:.0f}",
-                        "ETA": eta_str
-                    })
-                    # print("Done updating bars")
-
-                # ——— Periodic checkpointing every 30 min ———
-                current_time = time.time()
-                if current_time - last_checkpoint_time >= 30 * 60:
-                    accelerator.wait_for_everyone()
-                    if accelerator.is_main_process:
-                        accelerator.save_state(output_dir=checkpoint_path, safe_serialization=False)
-                        unwrapped = accelerator.unwrap_model(model)
-                        unwrapped.save_pretrained(checkpoint_path)
-                    accelerator.wait_for_everyone()
-                    last_checkpoint_time = current_time
-                    if accelerator.is_main_process:
-                        print(
-                            f"[Checkpoint] Epoch {epoch+1}, "
-                            f"Step {step+1}/{steps_per_epoch}, "
-                            f"Avg Loss {avg_loss:.4f}"
+                with accelerator.accumulate(model):
+                    with accelerator.autocast():
+                        outputs = model(
+                            input_ids=batch["input_ids"],
+                            attention_mask=batch["attention_mask"],
+                            labels=batch["labels"],
                         )
+                        loss = outputs.loss
 
-        token_bar.close()
-        loss_bar.close()
+                        accelerator.backward(loss)
+                        optimizer.step()
+                        scheduler.step()
+                        optimizer.zero_grad()
+                        local_sgd.step()
 
-        # End‑of‑epoch summary
-        epoch_time = time.time() - epoch_start
-        print(
-            f"Epoch {epoch+1} completed in {datetime.timedelta(seconds=int(epoch_time))} — "
-            f"Final Avg Loss {avg_loss:.4f}"
-        )
+                        # Gather and average loss across GPUs
+                        loss = accelerator.gather(loss).mean()
+                        total_loss += loss.item()
+                        avg_loss = total_loss / (step + 1)
+                    # print("done accumulating gradients")
+                    # Count only real tokens on this shard
+                    # accelerator.wait_for_everyone()
+                    real_tokens = accelerator.gather(batch["attention_mask"]).sum().item()
+                    processed_tokens += real_tokens
+                    # print("Done gathering real tokens")
+                    if is_main:
+                        # print("updating bars")
+                        token_bar.update(real_tokens)
+                        # Update loss bar
+                        loss_bar.update(1)
+                        loss_bar.set_postfix({"loss": f"{avg_loss:.4f}"})
+                        # Update token bar postfix with tok/s and ETA
+                        elapsed = time.time() - epoch_start
+                        tok_per_sec = processed_tokens / elapsed if elapsed > 0 else 0
+                        remaining = max(total_tokens - processed_tokens, 0)
+                        eta_sec = remaining / tok_per_sec if tok_per_sec > 0 else 0
+                        eta_str = str(datetime.timedelta(seconds=int(eta_sec)))
+                        token_bar.set_postfix({
+                            "tok/s": f"{tok_per_sec:.0f}",
+                            "ETA": eta_str
+                        })
+                        # print("Done updating bars")
 
-        accelerator.wait_for_everyone()
-        accelerator.save_state(output_dir=checkpoint_path)
+                    # ——— Periodic checkpointing every 30 min ———
+                    current_time = time.time()
+                    if current_time - last_checkpoint_time >= 30 * 60:
+                        accelerator.wait_for_everyone()
+                        if accelerator.is_main_process:
+                            accelerator.save_state(output_dir=checkpoint_path, safe_serialization=False)
+                            unwrapped = accelerator.unwrap_model(model)
+                            unwrapped.save_pretrained(checkpoint_path)
+                            print("[Checkpoint] Saved model state and optimizer")
+                        accelerator.wait_for_everyone()
+                        last_checkpoint_time = current_time
+
+            token_bar.close()
+            loss_bar.close()
+
+            # End‑of‑epoch summary
+            epoch_time = time.time() - epoch_start
+            print(
+                f"Epoch {epoch+1} completed in {datetime.timedelta(seconds=int(epoch_time))} — "
+                f"Final Avg Loss {avg_loss:.4f}"
+            )
+
+            accelerator.wait_for_everyone()
+            accelerator.save_state(output_dir=checkpoint_path)
 
 
 
@@ -274,7 +202,14 @@ def main():
     # split_batches=True,       # Split fetched batches across processes
     # )
     # accelerator = Accelerator(dataloader_config=dataloader_config, gradient_accumulation_steps=1)
-    accelerator = Accelerator()
+    # accelerator = Accelerator(dynamo_backend="eager")  # use inductor mode for dynamo
+    dataloader_config = DataLoaderConfiguration(
+        split_batches=False,  # Each process fetches its own batch
+        dispatch_batches=False,  # Disable dispatching to avoid splitting batches
+    )
+    accelerator = Accelerator(dataloader_config)
+    # accelerator = Accelerator()
+    accelerator.even_batches = False  # Disable "even batches" enforcement since we use a batch_sampler without fixed batch_size
 
     parser = argparse.ArgumentParser(description="Chatbot Training Script with Accelerate")
     parser.add_argument("--config_path", type=str, required=True, help="Path to the configuration file")
@@ -288,14 +223,31 @@ def main():
     tokenizer.pad_token = tokenizer.eos_token
 
     train_loader, val_loader, test_loader, collate_fn, total_tokens_train = data_loader(config, tokenizer, config["cache_path"])
+    # Build the GPT-2 model from scratch based on our config
     model = build_model(config)
+
+    # Compile with TorchDynamo + Inductor in dynamic‐shape mode:
+    # - dynamic=True tells Inductor to emit a single polymorphic kernel
+    #   that can handle varying sequence lengths without recompiling each
+    #   time a new input shape is seen.
+    # - This avoids unbounded graph‐caching and GPU memory growth
+    #   when training with multi‐GPU and variable padding.
+    # model = torch.compile(model, backend="inductor", dynamic=True)
+    # Compile with TorchDynamo + Inductor for maximum training throughput.
+    # We use a static (fullgraph) compile since all batch‐shapes are now fixed.
+    # model = torch.compile(
+    #     model,
+    #     backend="inductor",
+    #     fullgraph=True,
+    #     dynamic=False,
+    # )
 
     optimizer = AdamW(model.parameters(), lr=config["learning_rate"], weight_decay=config["weight_decay"])
    
     model, optimizer, train_loader, test_loader, val_loader = accelerator.prepare(
         model, optimizer, train_loader, test_loader, val_loader
     )
-
+    # model = torch.compile(model, backend="inductor")
     scheduler = get_scheduler(
         "cosine",
         optimizer=optimizer,

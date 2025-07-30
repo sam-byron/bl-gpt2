@@ -13,7 +13,7 @@ from itertools import chain
 from concurrent.futures import ProcessPoolExecutor
 import multiprocessing as mp
 import torch
-from torch.utils.data import DataLoader, Dataset
+from torch.utils.data import DataLoader, Dataset, Sampler
 from collator import Collator
 from concurrent.futures import ThreadPoolExecutor, as_completed
 import time
@@ -22,6 +22,7 @@ from transformers import AutoTokenizer, get_scheduler
 import argparse
 import json
 from typing import Union
+from typing import List, Iterator
 
 # helper to compute total real tokens in a Dataset
 def compute_total_tokens(ds: Union[Dataset, object]) -> int:
@@ -35,28 +36,6 @@ def compute_total_tokens(ds: Union[Dataset, object]) -> int:
     # fallback for map‐style datasets returning dicts
     return sum(len(ex["input_ids"]) for ex in ds)
 
-def _load_chunk_path(path):
-    """Top‐level helper so ProcessPoolExecutor can pickle it."""
-    return torch.load(path, map_location="cpu")
-
-def _chunk_to_sequences(args):
-    """Helper to build fixed‐size blocks from one chunk in parallel."""
-    chunk, block_size, pad_token_id = args
-    sequences = []
-    for sequence in chunk:
-        seq = sequence.tolist() if isinstance(sequence, torch.Tensor) else sequence
-        if len(seq) < block_size:
-            pad = pad_token_id or 0
-            sequences.append(seq + [pad] * (block_size - len(seq)))
-        else:
-            for i in range(0, len(seq), block_size):
-                sub = seq[i : i + block_size]
-                if len(sub) < block_size:
-                    pad = pad_token_id or 0
-                    sub = sub + [pad] * (block_size - len(sub))
-                sequences.append(sub)
-    return sequences
-
 # helper to build index entries for one chunk file in parallel
 def _index_for_path(args):
     path, block_size = args
@@ -64,16 +43,20 @@ def _index_for_path(args):
     entries = []
     for seq_i, seq in enumerate(seqs):
         length = len(seq)
-        if length <= block_size:
-            entries.append((path, seq_i, 0, length))
-        else:
-            for i in range(0, length, block_size):
-                j = min(length, i + block_size)
-                entries.append((path, seq_i, i, j))
+        # We iterate up to length - 1. This elegantly ensures that any
+        # created block will have at least one token and a subsequent
+        # token to predict. It naturally skips sequences with length <= 1.
+        for i in range(0, length - 1, block_size):
+            start = i
+            # The end of the slice is the minimum of the full sequence length
+            # or the start of the next block.
+            end = min(length, i + block_size)
+            entries.append((path, seq_i, start, end))
     return entries
 
 class ChunkedDataset(Dataset):
-    def __init__(self, chunk_paths, block_size, dtype=torch.uint16, pad_token_id=None, cache_size=2):
+    # FIX 1: Change the default dtype to torch.long for compatibility with embedding layers.
+    def __init__(self, chunk_paths, block_size, dtype=torch.long, pad_token_id=None, cache_size=2):
         # shuffle once
         self.chunk_paths = list(chunk_paths)
         # random.shuffle(self.chunk_paths)
@@ -95,6 +78,8 @@ class ChunkedDataset(Dataset):
             lists_of_entries = executor.map(_index_for_path, args)
         # flatten into a single index_map
         self.index_map = list(chain.from_iterable(lists_of_entries))
+        # Precompute the true length of each block (before padding)
+        self.block_lengths = [end - start for (_, _, start, end) in self.index_map]
 
     def __len__(self):
         return len(self.index_map)
@@ -114,17 +99,6 @@ class ChunkedDataset(Dataset):
         # if len(lst) < self.block_size:
         #     lst = lst + [self.pad_token_id] * (self.block_size - len(lst))
         return torch.tensor(lst, dtype=self.dtype)
-
-
-def count_batches_in_chunk(args):
-    path, block_size, batch_size = args
-    seqs = torch.load(path, map_location="cpu")
-    # count how many sequences have length <= block_size
-    total = 0
-    total += sum(1 for seq in seqs if len(seq) < block_size)
-    total += sum(len(seq) // block_size for seq in seqs if len(seq) >= block_size)
-    return total // batch_size
-    # return sum(len(seq)//block_size for seq in seqs)
 
 
 def create_and_cache_splits(config):
@@ -183,6 +157,69 @@ def create_and_cache_splits(config):
     
     return train_paths, val_paths, test_paths
 
+
+class TokenBudgetBatchSampler(Sampler[List[int]]):
+    """
+    A BatchSampler that creates batches of indices where the total number of
+    tokens (based on sample lengths) does not exceed a specified budget.
+
+    To minimize padding and wasted computation, it sorts samples by length
+    before creating batches.
+    """
+    def __init__(self, lengths: List[int], max_tokens: int, shuffle: bool = True):
+        """
+        Args:
+            lengths: A list of integers representing the length of each sample
+                     in the dataset.
+            max_tokens: The maximum number of tokens allowed in a single batch.
+            shuffle: If True, the order of batches is shuffled at the beginning
+                     of each epoch.
+        """
+        if not isinstance(lengths, list) or not all(isinstance(l, int) for l in lengths):
+            raise TypeError("lengths must be a list of integers.")
+        if not isinstance(max_tokens, int) or max_tokens <= 0:
+            raise ValueError("max_tokens must be a positive integer.")
+
+        self.lengths = lengths
+        self.max_tokens = max_tokens
+        self.shuffle = shuffle
+        self.batches = self._create_batches()
+
+    def _create_batches(self) -> List[List[int]]:
+        # Create a list of (index, length) tuples and sort by length
+        indices_with_lengths = sorted(enumerate(self.lengths), key=lambda x: x[1])
+
+        batches = []
+        current_batch = []
+        current_token_count = 0
+
+        for index, length in indices_with_lengths:
+            if length > self.max_tokens:
+                print(f"Warning: Sample {index} with length {length} is larger than max_tokens "
+                      f"{self.max_tokens} and will be skipped.")
+                continue
+
+            if current_token_count + length > self.max_tokens and current_batch:
+                batches.append(current_batch)
+                current_batch = []
+                current_token_count = 0
+
+            current_batch.append(index)
+            current_token_count += length
+
+        if current_batch:
+            batches.append(current_batch)
+        return batches
+
+    def __iter__(self) -> Iterator[List[int]]:
+        if self.shuffle:
+            random.shuffle(self.batches)
+        yield from self.batches
+
+    def __len__(self) -> int:
+        return len(self.batches)
+
+
 def data_loader(config, tokenizer, cache_path):
     block_size = config["block_size"]
     batch_size = config["batch_size"]
@@ -209,17 +246,33 @@ def data_loader(config, tokenizer, cache_path):
 
     collate_fn = Collator(pad_id)
 
-    # build loaders (now we can use shuffle since it's a regular Dataset)
-    print("Creating DataLoader instances...")
-    train_loader = DataLoader(train_ds, batch_size=batch_size, shuffle=False,
-                              num_workers=16, pin_memory=True,
-                              collate_fn=collate_fn, prefetch_factor=8, drop_last=True)
+    # build dynamic, token‐based training batches
+    max_tokens = config.get("max_tokens", config["block_size"] * config["batch_size"])
+    print(f"Creating DataLoader with dynamic token batching (max_tokens={max_tokens})...")
+    lengths = train_ds.block_lengths
+    
+    train_batch_sampler = TokenBudgetBatchSampler(
+        lengths=lengths, 
+        max_tokens=max_tokens, 
+        shuffle=True
+    )
+    
+    print(f"  → {len(train_batch_sampler)} batches, up to {max_tokens} tokens each")
+    train_loader = DataLoader(
+        train_ds,
+        batch_sampler=train_batch_sampler,
+        num_workers=16,
+        pin_memory=True,
+        collate_fn=collate_fn,
+        prefetch_factor=8,
+    )
+
     val_loader   = DataLoader(val_ds,   batch_size=batch_size, shuffle=False,
-                              num_workers=4, pin_memory=True,
-                              collate_fn=collate_fn, prefetch_factor=2, drop_last=True)
+                               num_workers=4, pin_memory=True,
+                               collate_fn=collate_fn, prefetch_factor=2, drop_last=True)
     test_loader  = DataLoader(test_ds,  batch_size=batch_size, shuffle=False,
-                              num_workers=4, pin_memory=True,
-                              collate_fn=collate_fn, prefetch_factor=2, drop_last=True)
+                               num_workers=4, pin_memory=True,
+                               collate_fn=collate_fn, prefetch_factor=2, drop_last=True)
 
     print(f"Data preparation complete. "
           f"Train files: {len(train_paths)}, "
