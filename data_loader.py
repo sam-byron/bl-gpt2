@@ -76,7 +76,7 @@ class ChunkedDataset(Dataset):
     def __init__(self, chunk_paths, block_size, dtype=torch.uint16, pad_token_id=None, cache_size=2):
         # shuffle once
         self.chunk_paths = list(chunk_paths)
-        random.shuffle(self.chunk_paths)
+        # random.shuffle(self.chunk_paths)
         self.block_size   = block_size
         self.dtype        = dtype
         self.pad_token_id = pad_token_id or 0
@@ -111,42 +111,9 @@ class ChunkedDataset(Dataset):
         seq = self._chunk_cache[path][seq_i]
         sub = seq[start:end] if isinstance(seq, torch.Tensor) else seq[start:end]
         lst = sub.tolist() if isinstance(sub, torch.Tensor) else sub
-        if len(lst) < self.block_size:
-            lst = lst + [self.pad_token_id] * (self.block_size - len(lst))
+        # if len(lst) < self.block_size:
+        #     lst = lst + [self.pad_token_id] * (self.block_size - len(lst))
         return torch.tensor(lst, dtype=self.dtype)
-
-
-# class ChunkedDataset(Dataset):
-#     def __init__(self, chunk_paths, block_size, dtype=torch.uint16):
-#         # shuffle once for randomness
-#         self.chunk_paths = random.sample(chunk_paths, k=len(chunk_paths))
-#         self.block_size = block_size
-#         self.dtype = dtype
-#         self.chunk_cache = {}      # will hold loaded chunks
-#         self._build_index()        # build flat index of all blocks
-
-#     def _build_index(self):
-#         """Build a flat index of (path, seq_idx, start, end) for every block."""
-#         self.index_map = []
-#         for path in self.chunk_paths:
-#             sequences = torch.load(path, map_location="cpu")
-#             for seq_idx, seq in enumerate(sequences):
-#                 length = len(seq)
-#                 if length <= self.block_size:
-#                     self.index_map.append((path, seq_idx, 0, length))
-#                 else:
-#                     for i in range(0, length, self.block_size):
-#                         self.index_map.append((path, seq_idx, i, min(length, i + self.block_size)))
-
-#     def __len__(self):
-#         return len(self.index_map)
-
-#     def __getitem__(self, idx):
-#         path, seq_idx, start, end = self.index_map[idx]
-#         if path not in self.chunk_cache:
-#             self.chunk_cache[path] = torch.load(path, map_location="cpu")
-#         seq = self.chunk_cache[path][seq_idx]
-#         return torch.tensor(seq[start:end], dtype=self.dtype)
 
 
 def count_batches_in_chunk(args):
@@ -184,8 +151,8 @@ def create_and_cache_splits(config):
     random.shuffle(chunk_paths)
     
     train_frac = config.get("train_frac", 0.95)
-    # val_frac   = config.get("val_frac", 0.025)
-    val_frac   = config.get("val_frac", 0.0005)
+    val_frac   = config.get("val_frac", 0.025)
+    # val_frac   = config.get("val_frac", 0.0005)
     
     N = len(chunk_paths)
     idx1 = int(train_frac * N)
@@ -244,7 +211,7 @@ def data_loader(config, tokenizer, cache_path):
 
     # build loaders (now we can use shuffle since it's a regular Dataset)
     print("Creating DataLoader instances...")
-    train_loader = DataLoader(train_ds, batch_size=batch_size, shuffle=True,
+    train_loader = DataLoader(train_ds, batch_size=batch_size, shuffle=False,
                               num_workers=16, pin_memory=True,
                               collate_fn=collate_fn, prefetch_factor=8, drop_last=True)
     val_loader   = DataLoader(val_ds,   batch_size=batch_size, shuffle=False,
@@ -259,8 +226,8 @@ def data_loader(config, tokenizer, cache_path):
           f"Val files: {len(val_paths)}, "
           f"Test files: {len(test_paths)}")
 
-    # return train_loader, val_loader, test_loader, collate_fn, total_tokens_train
-    return val_loader, val_loader, test_loader, collate_fn, total_tokens_val
+    return train_loader, val_loader, test_loader, collate_fn, total_tokens_train
+    # return val_loader, val_loader, test_loader, collate_fn, total_tokens_val
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description="Iter Data Loader Script")

@@ -16,8 +16,14 @@ class Collator:
             padding_value=self.pad_id,
         )
         attention_mask = (input_ids != self.pad_id).long()
+        labels = input_ids.clone()
+        # # labels are the same as input_ids, but shifted by one position
+        # labels[:, :-1] = input_ids[:, 1:]
+        # labels[:, -1] = self.pad_id  # last label is always the pad token
+        labels[attention_mask == 0] = -100  
+        # labels = labels.masked_fill(input_ids == self.pad_id, -100)
         return {
             "input_ids":      input_ids,
             "attention_mask": attention_mask,
-            "labels":         input_ids.clone(),
+            "labels":         labels,
         }

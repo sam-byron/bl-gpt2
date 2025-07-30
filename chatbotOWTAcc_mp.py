@@ -162,6 +162,11 @@ def train_loop(
         )
 
         for step, batch in enumerate(train_loader):
+            # --- ensure every GPU sees the same sequence‐length before any collectives ---
+            # pad each tensor in batch to the global max length across processes
+            for key in ("input_ids", "attention_mask", "labels"):
+                batch[key] = accelerator.pad_across_processes(batch[key], dim=1)
+
             with accelerator.accumulate(model):
                 with accelerator.autocast():
                     outputs = model(
@@ -180,27 +185,29 @@ def train_loop(
                     loss = accelerator.gather(loss).mean()
                     total_loss += loss.item()
                     avg_loss = total_loss / (step + 1)
-
+                # print("done accumulating gradients")
                 # Count only real tokens on this shard
+                accelerator.wait_for_everyone()
                 real_tokens = accelerator.gather(batch["attention_mask"]).sum().item()
                 processed_tokens += real_tokens
-
+                # print("Done gathering real tokens")
                 if is_main:
+                    # print("updating bars")
                     token_bar.update(real_tokens)
                     # Update loss bar
-                    # loss_bar.update(1)
+                    loss_bar.update(1)
                     loss_bar.set_postfix({"loss": f"{avg_loss:.4f}"})
-
-                # Update token bar postfix with tok/s and ETA
-                elapsed = time.time() - epoch_start
-                tok_per_sec = processed_tokens / elapsed if elapsed > 0 else 0
-                remaining = max(total_tokens - processed_tokens, 0)
-                eta_sec = remaining / tok_per_sec if tok_per_sec > 0 else 0
-                eta_str = str(datetime.timedelta(seconds=int(eta_sec)))
-                token_bar.set_postfix({
-                    "tok/s": f"{tok_per_sec:.0f}",
-                    "ETA": eta_str
-                })
+                    # Update token bar postfix with tok/s and ETA
+                    elapsed = time.time() - epoch_start
+                    tok_per_sec = processed_tokens / elapsed if elapsed > 0 else 0
+                    remaining = max(total_tokens - processed_tokens, 0)
+                    eta_sec = remaining / tok_per_sec if tok_per_sec > 0 else 0
+                    eta_str = str(datetime.timedelta(seconds=int(eta_sec)))
+                    token_bar.set_postfix({
+                        "tok/s": f"{tok_per_sec:.0f}",
+                        "ETA": eta_str
+                    })
+                    # print("Done updating bars")
 
                 # ——— Periodic checkpointing every 30 min ———
                 current_time = time.time()
@@ -260,14 +267,14 @@ def main():
         device_id=torch.device(f"cuda:{local_rank}"),   # <-- pass a torch.device
     )
     
-    # You need to tell Accelerate not to “dispatch” the same batch to every rank when using an IterableDataset (or else split each global batch into per‐rank pieces). Two ways to do this:
-    # Option A) Disable dispatching entirely by passing dispatch_batches=False
-    dataloader_config = DataLoaderConfiguration(
-    dispatch_batches=False,  # Each process fetches its own batch
-    split_batches=True,       # Split fetched batches across processes
-    )
-    accelerator = Accelerator(dataloader_config=dataloader_config, gradient_accumulation_steps=1)
-    # accelerator = Accelerator(dataloader_config=dataloader_config)
+    # # You need to tell Accelerate not to “dispatch” the same batch to every rank when using an IterableDataset (or else split each global batch into per‐rank pieces). Two ways to do this:
+    # # Option A) Disable dispatching entirely by passing dispatch_batches=False
+    # dataloader_config = DataLoaderConfiguration(
+    # dispatch_batches=False,  # Each process fetches its own batch
+    # split_batches=True,       # Split fetched batches across processes
+    # )
+    # accelerator = Accelerator(dataloader_config=dataloader_config, gradient_accumulation_steps=1)
+    accelerator = Accelerator()
 
     parser = argparse.ArgumentParser(description="Chatbot Training Script with Accelerate")
     parser.add_argument("--config_path", type=str, required=True, help="Path to the configuration file")
