@@ -13,7 +13,7 @@ from itertools import chain
 from concurrent.futures import ProcessPoolExecutor
 import multiprocessing as mp
 import torch
-from torch.utils.data import DataLoader, Dataset, Sampler
+from torch.utils.data import DataLoader, Dataset, Sampler, BatchSampler
 from collator import Collator
 from concurrent.futures import ThreadPoolExecutor, as_completed
 import time
@@ -23,6 +23,7 @@ import argparse
 import json
 from typing import Union
 from typing import List, Iterator
+# from accelerate.state import BatchSamplerShard
 
 # helper to compute total real tokens in a Dataset
 def compute_total_tokens(ds: Union[Dataset, object]) -> int:
@@ -158,7 +159,7 @@ def create_and_cache_splits(config):
     return train_paths, val_paths, test_paths
 
 
-class TokenBudgetBatchSampler(Sampler[List[int]]):
+class TokenBudgetBatchSampler(BatchSampler):
     """
     A BatchSampler that creates batches of indices where the total number of
     tokens (based on sample lengths) does not exceed a specified budget.
@@ -166,7 +167,7 @@ class TokenBudgetBatchSampler(Sampler[List[int]]):
     To minimize padding and wasted computation, it sorts samples by length
     before creating batches.
     """
-    def __init__(self, lengths: List[int], max_tokens: int, shuffle: bool = True):
+    def __init__(self, lengths: List[int], max_tokens: int, shuffle: bool = False):
         """
         Args:
             lengths: A list of integers representing the length of each sample
@@ -256,6 +257,28 @@ def data_loader(config, tokenizer, cache_path):
         max_tokens=max_tokens, 
         shuffle=True
     )
+
+    # from .state import AcceleratorState
+    # #  Grab defaults from AcceleratorState
+    # state = AcceleratorState()
+    # if num_processes is None:
+    #     num_processes = state.num_processes
+    # if process_index is None:
+    #     process_index = state.process_index
+
+    # # # Sanity check
+    # # if split_batches and dataloader.batch_size % num_processes != 0:
+    # #     raise ValueError(
+    # #         f"Using `split_batches=True` requires that the batch size ({dataloader.batch_size}) "
+    # #         f"to be a round multiple of the number of processes ({num_processes})."
+    # #     )
+
+    # new_batch_sampler = BatchSamplerShard(
+    #     dataloader.batch_sampler,
+    #     num_processes=num_processes,
+    #     process_index=process_index,
+    #     split_batches=split_batches,
+    # )
     
     print(f"  → {len(train_batch_sampler)} batches, up to {max_tokens} tokens each")
     train_loader = DataLoader(
@@ -265,6 +288,7 @@ def data_loader(config, tokenizer, cache_path):
         pin_memory=True,
         collate_fn=collate_fn,
         prefetch_factor=8,
+        shuffle=True,  # already shuffled by TokenBudgetBatchSampler
     )
 
     val_loader   = DataLoader(val_ds,   batch_size=batch_size, shuffle=False,

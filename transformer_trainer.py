@@ -15,7 +15,7 @@ import time
 import torch.distributed as dist
 import traceback
 from datetime import timedelta
-import torch.distributed as dist
+# import torch.distributed as dist
 
 class EmptyDataset(Dataset):
     def __len__(self): 
@@ -109,6 +109,9 @@ def train_loop(
                         loss = outputs.loss
 
                         accelerator.backward(loss)
+                         # Clip gradients to prevent them from exploding, a common cause of NaNs.
+                        if accelerator.sync_gradients:
+                            accelerator.clip_grad_norm_(model.parameters(), config["max_grad_norm"])
                         optimizer.step()
                         scheduler.step()
                         optimizer.zero_grad()
@@ -116,7 +119,13 @@ def train_loop(
 
                         # Gather and average loss across GPUs
                         loss = accelerator.gather(loss).mean()
-                        total_loss += loss.item()
+                        if loss.isnan() or loss.isinf():
+                            # Print a warning and skip this step
+                            if is_main:
+                                print(f"Warning: NaN or Inf loss encountered at step {step} in epoch {epoch+1}. Skipping this step.")
+                            continue
+                        else:
+                            total_loss += loss.item()
                         avg_loss = total_loss / (step + 1)
                     # print("done accumulating gradients")
                     # Count only real tokens on this shard
@@ -129,7 +138,10 @@ def train_loop(
                         token_bar.update(real_tokens)
                         # Update loss bar
                         loss_bar.update(1)
-                        loss_bar.set_postfix({"loss": f"{avg_loss:.4f}"})
+                        loss_bar.set_postfix({
+                            "loss": f"{loss:.4f}",
+                            "avg_loss": f"{avg_loss:.4f}"
+                        })
                         # Update token bar postfix with tok/s and ETA
                         elapsed = time.time() - epoch_start
                         tok_per_sec = processed_tokens / elapsed if elapsed > 0 else 0
@@ -166,6 +178,9 @@ def train_loop(
 
             accelerator.wait_for_everyone()
             accelerator.save_state(output_dir=checkpoint_path)
+            unwrapped = accelerator.unwrap_model(model)
+            unwrapped.save_pretrained(checkpoint_path)
+            print("[Checkpoint] Saved model state and optimizer")
 
 
 
@@ -185,15 +200,15 @@ def main():
 
 
     # initialize process group with explicit device_id
-    dist.init_process_group(
-        backend="nccl",
-        init_method=f"tcp://{master_addr}:{master_port}",
-        world_size=world_size,
-        rank=local_rank,
-        timeout=timedelta(minutes=10),
-        # device_id=local_rank,
-        device_id=torch.device(f"cuda:{local_rank}"),   # <-- pass a torch.device
-    )
+    # dist.init_process_group(
+    #     backend="nccl",
+    #     init_method=f"tcp://{master_addr}:{master_port}",
+    #     world_size=world_size,
+    #     rank=local_rank,
+    #     timeout=timedelta(minutes=10),
+    #     # device_id=local_rank,
+    #     device_id=torch.device(f"cuda:{local_rank}"),   # <-- pass a torch.device
+    # )
     
     # # You need to tell Accelerate not to “dispatch” the same batch to every rank when using an IterableDataset (or else split each global batch into per‐rank pieces). Two ways to do this:
     # # Option A) Disable dispatching entirely by passing dispatch_batches=False
@@ -203,12 +218,12 @@ def main():
     # )
     # accelerator = Accelerator(dataloader_config=dataloader_config, gradient_accumulation_steps=1)
     # accelerator = Accelerator(dynamo_backend="eager")  # use inductor mode for dynamo
-    dataloader_config = DataLoaderConfiguration(
-        split_batches=False,  # Each process fetches its own batch
-        dispatch_batches=False,  # Disable dispatching to avoid splitting batches
-    )
-    accelerator = Accelerator(dataloader_config)
-    # accelerator = Accelerator()
+    # dataloader_config = DataLoaderConfiguration(
+    #     split_batches=False,  # Each process fetches its own batch
+    #     dispatch_batches=False,  # Disable dispatching to avoid splitting batches
+    # )
+    # accelerator = Accelerator(dataloader_config)
+    accelerator = Accelerator()
     accelerator.even_batches = False  # Disable "even batches" enforcement since we use a batch_sampler without fixed batch_size
 
     parser = argparse.ArgumentParser(description="Chatbot Training Script with Accelerate")
@@ -244,8 +259,8 @@ def main():
 
     optimizer = AdamW(model.parameters(), lr=config["learning_rate"], weight_decay=config["weight_decay"])
    
-    model, optimizer, train_loader, test_loader, val_loader = accelerator.prepare(
-        model, optimizer, train_loader, test_loader, val_loader
+    model, optimizer, train_loader, test_loader, val_loader, batch_sampler = accelerator.prepare(
+        model, optimizer, train_loader, test_loader, val_loader, train_loader.batch_sampler
     )
     # model = torch.compile(model, backend="inductor")
     scheduler = get_scheduler(
