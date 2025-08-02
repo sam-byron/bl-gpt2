@@ -32,6 +32,7 @@ def build_model(config):
         n_layer=config["n_layer"],
         n_head=config["n_head"],
         loss_type="cross_entropy", # Original loss used to train GPT-2
+        max_length=config["max_length"],
     )
     model = GPT2LMHeadModel(model_config)
 
@@ -156,12 +157,13 @@ def train_loop(
 
                     # ——— Periodic checkpointing every 30 min ———
                     current_time = time.time()
-                    if current_time - last_checkpoint_time >= 30 * 60:
+                    if current_time - last_checkpoint_time >= 10 * 60:
                         accelerator.wait_for_everyone()
                         if accelerator.is_main_process:
                             accelerator.save_state(output_dir=checkpoint_path, safe_serialization=False)
                             unwrapped = accelerator.unwrap_model(model)
                             unwrapped.save_pretrained(checkpoint_path)
+                            tokenizer.save_pretrained(config["cache_path"])  # Save tokenizer to cache path
                             print("[Checkpoint] Saved model state and optimizer")
                         accelerator.wait_for_everyone()
                         last_checkpoint_time = current_time
@@ -180,6 +182,7 @@ def train_loop(
             accelerator.save_state(output_dir=checkpoint_path)
             unwrapped = accelerator.unwrap_model(model)
             unwrapped.save_pretrained(checkpoint_path)
+            tokenizer.save_pretrained(config["cache_path"])  # Save tokenizer to cache path
             print("[Checkpoint] Saved model state and optimizer")
 
 

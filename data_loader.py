@@ -167,7 +167,7 @@ class TokenBudgetBatchSampler(BatchSampler):
     To minimize padding and wasted computation, it sorts samples by length
     before creating batches.
     """
-    def __init__(self, lengths: List[int], max_tokens: int, shuffle: bool = False):
+    def __init__(self, lengths: List[int], max_tokens: int, shuffle: bool = True):
         """
         Args:
             lengths: A list of integers representing the length of each sample
@@ -288,7 +288,6 @@ def data_loader(config, tokenizer, cache_path):
         pin_memory=True,
         collate_fn=collate_fn,
         prefetch_factor=8,
-        shuffle=True,  # already shuffled by TokenBudgetBatchSampler
     )
 
     val_loader   = DataLoader(val_ds,   batch_size=batch_size, shuffle=False,

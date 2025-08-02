@@ -161,14 +161,18 @@ def main():
     args = parser.parse_args()
     with open(args.config_path, "r") as config_file:
         config = json.load(config_file)
+    tokenizer = AutoTokenizer.from_pretrained("bert-base-uncased")
     if args.sanitize:
         # Sanitize the chunks in the cache directory
         print(f"Sanitizing chunks...")
         valid_count, corrupted_count = sanitize_chunks_fast(config, 32)
         print(f"Valid chunks: {valid_count}, Corrupted chunks removed: {corrupted_count}")
+        tokenizer.save_pretrained(config["cache_path"])  # Save tokenizer to cache path
         return
-    tokenizer = AutoTokenizer.from_pretrained(config["model_name"])
-    tokenizer.pad_token = tokenizer.eos_token
+    
+    tokenizer.save_pretrained(config["cache_path"])  # Save tokenizer to cache path
+    # tokenizer = BertTokenizer.from_pretrained('bert-base-uncased')
+    # tokenizer.pad_token = tokenizer.eos_token
     prepare_data(
         config, tokenizer, config["cache_path"]
     )
